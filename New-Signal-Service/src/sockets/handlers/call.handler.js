@@ -17,9 +17,28 @@ function registerCallHandler(io, socket) {
     logger.info(`[call] ${socket.id} joined ${roomName}`);
 
     if (peerAlreadyPresent) {
-      // Both parties now in the room — tell everyone to stop ringing
-      io.to(roomKey).emit('call:peer_joined');
+      // Tell the waiting peer to initiate the WebRTC offer
+      const [waitingSocketId] = room;
+      io.to(waitingSocketId).emit('call:peer_joined', { initiateOffer: true });
+      // Tell the newcomer their peer is present
+      socket.emit('call:peer_joined', { initiateOffer: false });
     }
+  });
+
+  // ── WebRTC signaling relay ─────────────────────────────────────────────────
+  socket.on('call:webrtc_offer', ({ roomName, offer } = {}) => {
+    if (!roomName || !offer) return;
+    socket.to(`call::${roomName}`).emit('call:webrtc_offer', { offer });
+  });
+
+  socket.on('call:webrtc_answer', ({ roomName, answer } = {}) => {
+    if (!roomName || !answer) return;
+    socket.to(`call::${roomName}`).emit('call:webrtc_answer', { answer });
+  });
+
+  socket.on('call:ice_candidate', ({ roomName, candidate } = {}) => {
+    if (!roomName || !candidate) return;
+    socket.to(`call::${roomName}`).emit('call:ice_candidate', { candidate });
   });
 
   socket.on('call:end', ({ roomName } = {}) => {

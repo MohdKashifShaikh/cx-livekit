@@ -11,22 +11,56 @@ function initials(name) {
 }
 
 function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomName, onEnd }) {
-  const videoRef  = useRef(null)
-  const streamRef = useRef(null)
-  const socketRef = useRef(null)
-  const endedSelf = useRef(false)
+  const videoRef       = useRef(null)
+  const remoteVideoRef = useRef(null)
+  const streamRef      = useRef(null)
+  const socketRef      = useRef(null)
+  const pcRef          = useRef(null)
+  const endedSelf      = useRef(false)
+  const pendingOffer   = useRef(false)
 
   const [cameraOn,  setCameraOn]  = useState(false)
   const [micOn,     setMicOn]     = useState(false)
   const [hasCamera, setHasCamera] = useState(false)
   const [hasMic,    setHasMic]    = useState(false)
+  const [remoteStream, setRemoteStream] = useState(null)
 
-  // ── Socket: join call room, listen for remote end ──────────────────────────
+  // ── Socket + WebRTC signaling ──────────────────────────────────────────────
   useEffect(() => {
     const socket = io(SIGNAL_URL, { transports: ['websocket'] })
     socketRef.current = socket
 
     socket.on('connect', () => socket.emit('call:join_room', { roomName }))
+
+    socket.on('call:peer_joined', async ({ initiateOffer } = {}) => {
+      if (!initiateOffer) return
+      const pc = pcRef.current
+      if (!pc) { pendingOffer.current = true; return }
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      socket.emit('call:webrtc_offer', { roomName, offer })
+    })
+
+    socket.on('call:webrtc_offer', async ({ offer }) => {
+      const pc = pcRef.current
+      if (!pc) return
+      await pc.setRemoteDescription(new RTCSessionDescription(offer))
+      const answer = await pc.createAnswer()
+      await pc.setLocalDescription(answer)
+      socket.emit('call:webrtc_answer', { roomName, answer })
+    })
+
+    socket.on('call:webrtc_answer', async ({ answer }) => {
+      const pc = pcRef.current
+      if (!pc) return
+      await pc.setRemoteDescription(new RTCSessionDescription(answer))
+    })
+
+    socket.on('call:ice_candidate', async ({ candidate }) => {
+      const pc = pcRef.current
+      if (!pc) return
+      try { await pc.addIceCandidate(new RTCIceCandidate(candidate)) } catch {}
+    })
 
     socket.on('call:ended', () => {
       endedSelf.current = true
@@ -36,6 +70,8 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
     return () => {
       if (!endedSelf.current) socket.emit('call:end', { roomName })
       socket.disconnect()
+      pcRef.current?.close()
+      pcRef.current = null
     }
   }, [roomName])
 
@@ -47,8 +83,6 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
     audio.play().catch(() => {})
 
     const stopRing = () => { audio.pause(); audio.currentTime = 0 }
-
-    // Stop ring as soon as the agent joins the call room
     const onPeerJoined = () => stopRing()
     socketRef.current?.on('call:peer_joined', onPeerJoined)
 
@@ -58,7 +92,7 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
     }
   }, [])
 
-  // ── Media ──────────────────────────────────────────────────────────────────
+  // ── Media + PeerConnection setup ───────────────────────────────────────────
   useEffect(() => {
     let mounted = true
     async function init() {
@@ -90,6 +124,28 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
       setCameraOn(gotCamera)
       setMicOn(gotMic)
       if (videoRef.current) videoRef.current.srcObject = combined
+
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
+      pcRef.current = pc
+
+      combined.getTracks().forEach(track => pc.addTrack(track, combined))
+
+      pc.ontrack = (event) => {
+        if (event.streams?.[0]) setRemoteStream(event.streams[0])
+      }
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socketRef.current?.emit('call:ice_candidate', { roomName, candidate: event.candidate })
+        }
+      }
+
+      if (pendingOffer.current && socketRef.current) {
+        pendingOffer.current = false
+        const offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        socketRef.current.emit('call:webrtc_offer', { roomName, offer })
+      }
     }
     init()
     return () => {
@@ -97,6 +153,13 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
       streamRef.current?.getTracks().forEach(t => t.stop())
     }
   }, [])
+
+  // ── Attach remote stream to video element ──────────────────────────────────
+  useEffect(() => {
+    if (remoteVideoRef.current && remoteStream) {
+      remoteVideoRef.current.srcObject = remoteStream
+    }
+  }, [remoteStream])
 
   function toggleCamera() {
     const next = !cameraOn
@@ -132,12 +195,16 @@ function DemoCallUI({ selfName, remoteName, selectedCamera, selectedMic, roomNam
       <div className="flex-1 flex items-center justify-center p-6 gap-4">
         {/* Remote tile */}
         <div className="relative flex-1 max-w-lg bg-gray-800 rounded-2xl overflow-hidden" style={{ aspectRatio: '16/9' }}>
-          <div className="w-full h-full flex flex-col items-center justify-center gap-3">
-            <div className="w-20 h-20 rounded-full bg-indigo-600 flex items-center justify-center shadow-lg">
-              <span className="text-2xl font-bold text-white">{initials(remoteName)}</span>
+          <video ref={remoteVideoRef} autoPlay playsInline
+            className={`w-full h-full object-cover ${remoteStream ? '' : 'hidden'}`} />
+          {!remoteStream && (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-3">
+              <div className="w-20 h-20 rounded-full bg-indigo-600 flex items-center justify-center shadow-lg">
+                <span className="text-2xl font-bold text-white">{initials(remoteName)}</span>
+              </div>
+              <span className="text-gray-300 font-medium text-sm">{remoteName}</span>
             </div>
-            <span className="text-gray-300 font-medium text-sm">{remoteName}</span>
-          </div>
+          )}
           <div className="absolute bottom-3 left-4 text-white text-xs bg-black/40 px-2 py-0.5 rounded-md">{remoteName}</div>
         </div>
 
